@@ -19,6 +19,11 @@ fuelgauge_status_s _sysfuel = {.connected=false, .percent=100};
 #define CRITICAL_SHUTDOWN_TIMEOUT_US 6500 * 1000 // 6.5 seconds
 #define DISCONNECT_TIMEOUT_US 30 * 1000 * 1000 // 30 second timeout to shut down when disconnected
 bool _shutdown_timeout_initiated = false;
+// A hub's 5 V can dip under the PMIC's plugged threshold (the battery + ~135 mV) while it switches a
+// port on. Shutting down on that strands the controller: ship mode waits for the input to fall under
+// about 1.3 V, so it sits powered but stopped until the cable comes out. An unplug has to be read
+// twice, a second apart, before it counts.
+static bool _unplug_pending = false;
 int  _shutdown_timeout_reset = 0;
 bool _shutdown_lockout = false;
 void sysmon_set_critical_shutdown(void);
@@ -89,8 +94,9 @@ void sysmon_task(uint64_t timestamp)
     static battery_status_s tmp_battery;
     static fuelgauge_status_s tmp_fuel;
 
-    // Flip between updating battery and fuel gauge status
-    if(flipflop)
+    // Flip between updating battery and fuel gauge status (an unplug waiting to be confirmed reads
+    // the battery every time)
+    if(flipflop || _unplug_pending)
     {
         battery_update_status();
         battery_get_status(&tmp_battery);
@@ -107,8 +113,13 @@ void sysmon_task(uint64_t timestamp)
     {
         if(_sysbattery.plugged && !tmp_battery.plugged)
         {
-            // UNPLUG EVENT
-            _sysmon_event_handler(SYSMON_EVT_UNPLUG);
+            if(_unplug_pending)
+            {
+                // UNPLUG EVENT
+                _sysmon_event_handler(SYSMON_EVT_UNPLUG);
+                return;
+            }
+            _unplug_pending = true;
             return;
         }
         else if(!_sysbattery.plugged && tmp_battery.plugged)
@@ -117,6 +128,7 @@ void sysmon_task(uint64_t timestamp)
             _sysmon_event_handler(SYSMON_EVT_PLUG);
         }
 
+        _unplug_pending = false;
         _sysbattery = tmp_battery;
     }
 

@@ -16,6 +16,7 @@
 #define BQ25180_REG_SHIP_RST    0x9
 #define BQ25180_REG_SYS_REG     0xA
 #define BQ25180_REG_ICHG_CTRL   0x4
+#define BQ25180_REG_CHARGECTRL0 0x5
 #define BQ25180_REG_IC_CTRL     0x7
 #define BQ25180_REG_TMR_ILIM    0x8
 
@@ -24,6 +25,8 @@
 #define BQ25180_SHIP_RST_PUSH_RESET 0b00001001 // Long press = hardware reset, push button on
 #define BQ25180_MR_LPRESS_15S       0b10000000
 #define BQ25180_MR_LPRESS_MASK      0b11000000
+#define BQ25180_VINDPM_MASK         0b00001100 // CHARGECTRL0 VINDPM_1:0 (reset 11, off)
+#define BQ25180_VINDPM_4V5          0b00000100
 #define BQ25180_REG_MASK_ID     0xC
 
 #define BQ25180_ICHG_CHG_DIS    0x80 // ICHG_CTRL bit 7: 1 = charging disabled
@@ -223,6 +226,19 @@ static bool bq25180_set_source(battery_source_t source)
     return false;
 }
 
+// Input voltage limit (VINDPM) at 4.5 V, off from reset. A weak port or hub sags under load, and once
+// it is under the battery + ~135 mV the PMIC reads it as unplugged; with the limit the PMIC draws only
+// what keeps the input at 4.5 V, and the battery covers the rest. Not with no pack fitted: then
+// nothing could cover it.
+static bool bq25180_set_vindpm(void)
+{
+    uint8_t ctrl0 = 0;
+    if (!_reg_read(BQ25180_REG_CHARGECTRL0, &ctrl0))
+        return false;
+    ctrl0 = (uint8_t)((ctrl0 & ~BQ25180_VINDPM_MASK) | BQ25180_VINDPM_4V5);
+    return _reg_write(BQ25180_REG_CHARGECTRL0, ctrl0);
+}
+
 // Toggle charging via ICHG_CTRL bit 7, preserving the current rate code.
 static bool _charge_enable_set(uint8_t ichg_ctrl, bool enable)
 {
@@ -407,6 +423,7 @@ bool battery_driver_init(void)
     {
         bq25180_set_source(BATTERY_SOURCE_AUTO);
         battery_driver_set_charge_rate(cfg->charge_rate_ma);
+        bq25180_set_vindpm();
     }
     return true;
 }
