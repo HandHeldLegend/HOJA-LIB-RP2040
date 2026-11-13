@@ -43,6 +43,15 @@ bool _si_enabled(uint8_t code)
 // mechanical one's click is a full press on its axis.
 static bool _si_mech_axis[2] = {false, false};
 
+// The board's two touchpads are reported as the halves of one (hoja_config_s.sinput)
+static bool _si_touch_halves = false;
+
+// Which pad is that touchpad's first finger (0 the left, 1 the right), which were touched in the
+// report before, and which are clicked
+static uint8_t _si_touch_lead = 0;
+static bool _si_touch_was[2] = {false, false};
+static bool _si_touch_click[2] = {false, false};
+
 void sinput_api_hook_set_rumble(sinput_stereo_rumble_s rumble)
 {
     bool left_right = rumble.left.amplitude > rumble.right.amplitude ? false : true; 
@@ -193,6 +202,8 @@ bool sinput_api_hook_get_input(sinput_input_s *out)
 
     out->buttons.l_touchpad = input.presses[SINPUT_CODE_TP_1];
     out->buttons.r_touchpad = input.presses[SINPUT_CODE_TP_2];
+    _si_touch_click[0] = out->buttons.l_touchpad;
+    _si_touch_click[1] = out->buttons.r_touchpad;
 
     out->triggers.left  = (_si_mech_axis[0] && out->buttons.l_trigger) ? 4095 : input.inputs[SINPUT_CODE_LT_ANALOG];
     out->triggers.right = (_si_mech_axis[1] && out->buttons.r_trigger) ? 4095 : input.inputs[SINPUT_CODE_RT_ANALOG];
@@ -234,6 +245,14 @@ static void _si_touchpad(const touchpad_data_s *pad, int16_t *x, int16_t *y, int
                                                                     : (pad->pressure ? pad->pressure : 1u));
 }
 
+// A pad's whole width on one half of a touchpad: the left half (side -1) or the right (side 1).
+// Neither reaches the middle, so a host splitting the touchpad there never sees a finger cross.
+static int16_t _si_touch_half_x(int16_t x, int side)
+{
+    const int32_t half = ((int32_t)x + (side * (TOUCHPAD_EDGE + 2))) / 2;
+    return (int16_t)((half > TOUCHPAD_EDGE) ? TOUCHPAD_EDGE : half);
+}
+
 bool sinput_api_hook_get_touchpads(sinput_touchpads_s *out)
 {
     touchpad_data_s left = {0};
@@ -243,6 +262,40 @@ bool sinput_api_hook_get_touchpads(sinput_touchpads_s *out)
 
     _si_touchpad(&left, &out->left.x, &out->left.y, &out->left.pressure);
     _si_touchpad(&right, &out->right.x, &out->right.y, &out->right.pressure);
+
+    // The two fingers of one touchpad: the left pad's on its left half, the right pad's on its right
+    if (_si_touch_halves)
+    {
+        if (left.touched)
+            out->left.x = _si_touch_half_x(out->left.x, -1);
+        if (right.touched)
+            out->right.x = _si_touch_half_x(out->right.x, 1);
+
+        // Steam reads only the first finger of a touchpad SDL gives it (client of 2026-11-11), so
+        // the first finger is the pad clicked, or else the pad touched last, and the other pad
+        // again once that one lets go
+        if (right.touched && _si_touch_click[1] && !_si_touch_click[0])
+            _si_touch_lead = 1;
+        else if (left.touched && _si_touch_click[0] && !_si_touch_click[1])
+            _si_touch_lead = 0;
+        else if (right.touched && (!_si_touch_was[1] || !left.touched))
+            _si_touch_lead = 1;
+        else if (left.touched && (!_si_touch_was[0] || !right.touched))
+            _si_touch_lead = 0;
+        _si_touch_was[0] = left.touched;
+        _si_touch_was[1] = right.touched;
+
+        if (_si_touch_lead)
+        {
+            const int16_t first[3] = {out->right.x, out->right.y, out->right.pressure};
+            out->right.x = out->left.x;
+            out->right.y = out->left.y;
+            out->right.pressure = out->left.pressure;
+            out->left.x = first[0];
+            out->left.y = first[1];
+            out->left.pressure = first[2];
+        }
+    }
     return true;
 }
 
@@ -349,6 +402,7 @@ bool core_sinput_init(core_params_s *params)
     touchpad_data_s pad_left = {0};
     touchpad_data_s pad_right = {0};
     const bool touchpads = cb_hoja_read_touchpads(&pad_left, &pad_right);
+    _si_touch_halves = touchpads && dev_cfg && dev_cfg->sinput.touchpads_as_halves;
 
     sinput_device_cfg_s cfg = 
     {
@@ -380,6 +434,8 @@ bool core_sinput_init(core_params_s *params)
         {
             .touchpad_left = touchpads,
             .touchpad_right = touchpads,
+            // One touchpad with two fingers, and still a click for each pad
+            .single_surface = _si_touch_halves,
         },
         .leds =
         {

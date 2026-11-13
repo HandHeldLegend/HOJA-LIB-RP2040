@@ -217,6 +217,11 @@ typedef struct
         sinput_sdl_gamepad_type_t gamepad_type;
         sinput_sdl_face_style_t   face_buttons_style;
         uint8_t                   gamepad_subtype;
+        // A board with two touchpads reports one, each pad a finger on its own half of it and each
+        // with its own click: what a host that knows the gamepad type as a single-touchpad gamepad
+        // can use both pads through. The pad clicked or touched last is the first finger, for a host
+        // that reads only that one.
+        bool                      touchpads_as_halves;
     } sinput;
 
     // Physical face-button (SEWN) layout for boot mode selection:
