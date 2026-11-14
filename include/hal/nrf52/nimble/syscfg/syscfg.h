@@ -52,6 +52,9 @@
 #define MYNEWT_VAL_BLE_TRANSPORT_HS__custom     (1)
 #define MYNEWT_VAL_BLE_TRANSPORT_HS__native     (0)
 
+// No isochronous channels (LE Audio): their buffers would take 3.4 KB of RAM for nothing
+#define MYNEWT_VAL_BLE_TRANSPORT_ISO_COUNT      (0)
+
 #define MYNEWT_VAL_MCU_NATIVE           (0)
 
 #include "nimble_syscfg_defaults.h"
