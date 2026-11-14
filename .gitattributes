@@ -1,0 +1,2 @@
+# git apply needs a patch exactly as written: a CRLF checkout of one never applies
+*.patch text eol=lf
