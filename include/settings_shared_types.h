@@ -15,6 +15,7 @@ typedef enum
     CFG_BLOCK_HAPTIC, 
     CFG_BLOCK_USER, 
     CFG_BLOCK_INPUT,
+    CFG_BLOCK_WLAN,
     CFG_BLOCK_MAX,
 } cfg_block_t;
 
@@ -42,6 +43,7 @@ typedef enum
 #define CFG_INPUT_WII_PROFILE_VERSION 0x03
 
 #define CFG_BLOCK_SWITCHPAIR_VERSION 0x10
+#define CFG_BLOCK_WLAN_VERSION      0x10
 
 typedef enum 
 {
@@ -100,6 +102,12 @@ typedef enum
     HAPTIC_CMD_REFRESH, 
     HAPTIC_CMD_TEST_STRENGTH, 
 } haptic_cmd_t;
+
+typedef enum
+{
+    WLAN_CMD_REFRESH,
+    WLAN_CMD_CLEAR, // Forget the home network: name and password
+} wlan_cmd_t;
 
 typedef void (*setting_callback_t)(const uint8_t *data, uint16_t size);
 typedef void (*command_confirm_t)(cfg_block_t, uint8_t, uint8_t*, uint32_t);
@@ -306,6 +314,20 @@ typedef struct
     uint8_t reserved[47];
 } switchpairConfig_s;
 
+// wlanConfig_s.flags
+#define WLAN_FLAG_HOME_ENABLED  0x01 // Join the home network when no HOJA dongle is around
+#define WLAN_FLAG_HAS_PASSWORD  0x02 // Read only: a password is stored (it is never read back)
+#define WLAN_FLAG_KEEP_PASSWORD 0x04 // Write only: keep the stored password, ignore the field
+
+// The home network, for HHL Gamepad WLAN on a PC. The password is write-only: reads return it blank.
+typedef struct
+{
+    uint8_t wlan_config_version;
+    uint8_t flags;
+    char    ssid[33];      // Up to 32 bytes, NUL terminated
+    char    password[65];  // 8-63 character passphrase or 64 hex digits, NUL terminated; empty = open
+} wlanConfig_s;
+
 
 
 #pragma pack(pop)
@@ -330,11 +352,12 @@ typedef struct
 #define INPUT_CFB_SIZE      sizeof(inputConfig_s) // 2048
 
 #define SWITCHPAIR_CFB_SIZE sizeof(switchpairConfig_s) // 64
+#define WLAN_CFB_SIZE       sizeof(wlanConfig_s)       // 100
 
 // Byte size of all combined blocks
 #define TOTAL_CFB_SIZE (GAMEPAD_CFB_SIZE+HOVER_CFB_SIZE+RGB_CFB_SIZE+\
                         ANALOG_CFB_SIZE+TRIGGER_CFB_SIZE+IMU_CFB_SIZE+HAPTIC_CFB_SIZE+\
-                        USER_CFB_SIZE+INPUT_CFB_SIZE+SWITCHPAIR_CFB_SIZE)
+                        USER_CFB_SIZE+INPUT_CFB_SIZE+SWITCHPAIR_CFB_SIZE+WLAN_CFB_SIZE)
 
                         
 

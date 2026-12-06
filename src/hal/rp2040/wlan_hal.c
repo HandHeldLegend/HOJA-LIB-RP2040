@@ -28,6 +28,7 @@
 
 #include "dongle.h"
 #include "dongle_gamepad.h"
+#include "hal/rp2040/wlan_home.h"
 #include "transport/transport_wlan.h"
 
 /*
@@ -43,6 +44,8 @@
 #define NS_WLAN_SWITCH_FULL_REPORT_ID 0x30
 
 #define WLAN_RX_IDLE_SHUTDOWN_US (4ULL * 1000ULL * 1000ULL)
+// Neither a dongle nor a PC on the home network has taken it since power-up: power off
+#define WLAN_UNUSED_SHUTDOWN_US  (120ULL * 1000ULL * 1000ULL)
 
 static struct udp_pcb *_wlan_pcb = NULL;
 static core_params_s *_wlan_core_params = NULL;
@@ -51,8 +54,17 @@ static volatile bool _wlan_rx_pending = false;
 static uint64_t _wlan_last_rx_us = 0;
 static bool _wlan_rx_seen = false;
 static bool _wlan_idle_shutdown_sent = false;
+static uint64_t _wlan_started_us = 0;
 
 static dongle_cfg_gamepad_s _wlan_dgp_cfg = {0};
+
+// A HOJA dongle comes first. When a whole scan finds none but finds the home network set in the
+// config app, the gamepad goes there for HHL Gamepad WLAN; if that stays unreachable, it looks for a
+// dongle again.
+static bool _wlan_home = false;
+static volatile bool _wlan_scanning = false;
+static volatile bool _wlan_scan_saw_dongle = false;
+static volatile bool _wlan_scan_saw_home = false;
 static dongle_pkt_s _wlan_rx_pkt = {0};
 
 // --- Config app through the dongle ---
@@ -315,17 +327,10 @@ static void _wlan_service_rx_activity(uint64_t timestamp)
     _wlan_rx_seen = true;
 }
 
-static void _wlan_check_rx_idle_shutdown(uint64_t timestamp)
+static void _wlan_request_shutdown(void)
 {
-    if (!_wlan_rx_seen || _wlan_idle_shutdown_sent)
+    if (_wlan_idle_shutdown_sent)
         return;
-
-    if (_wlan_last_rx_us == 0)
-        return;
-
-    if (timestamp - _wlan_last_rx_us < WLAN_RX_IDLE_SHUTDOWN_US)
-        return;
-
     _wlan_idle_shutdown_sent = true;
 
     tp_evt_s evt = {
@@ -333,6 +338,25 @@ static void _wlan_check_rx_idle_shutdown(uint64_t timestamp)
         .evt_powercommand = {.power_command = TP_POWERCOMMAND_SHUTDOWN},
     };
     transport_evt_cb(evt);
+}
+
+static void _wlan_check_rx_idle_shutdown(uint64_t timestamp)
+{
+    if (!_wlan_rx_seen || _wlan_last_rx_us == 0)
+        return;
+
+    if (timestamp - _wlan_last_rx_us >= WLAN_RX_IDLE_SHUTDOWN_US)
+        _wlan_request_shutdown();
+}
+
+// Nothing took it: no dongle adopted it and no PC opened it on the home network
+static void _wlan_check_unused_shutdown(uint64_t timestamp)
+{
+    if (_wlan_rx_seen || wlan_home_was_opened())
+        return;
+
+    if (timestamp - _wlan_started_us >= WLAN_UNUSED_SHUTDOWN_US)
+        _wlan_request_shutdown();
 }
 
 // --- dongle_api_gamepad_hook_* ---
@@ -358,8 +382,17 @@ dongle_link_status_t dongle_api_gamepad_hook_link_up(void)
 static int _wlan_scan_cb(void *env, const cyw43_ev_scan_result_t *result)
 {
     (void)env;
-    if (result != NULL)
-        dongle_api_gamepad_scan_result((const char *)result->ssid, result->ssid_len, result->rssi);
+    if (result == NULL)
+        return 0;
+
+    const char *ssid = (const char *)result->ssid;
+    const size_t prefix = sizeof(DONGLE_WLAN_SSID_PREFIX) - 1;
+    if (result->ssid_len >= prefix && memcmp(ssid, DONGLE_WLAN_SSID_PREFIX, prefix) == 0)
+        _wlan_scan_saw_dongle = true;
+    if (wlan_home_is_ssid(ssid, result->ssid_len))
+        _wlan_scan_saw_home = true;
+
+    dongle_api_gamepad_scan_result(ssid, result->ssid_len, result->rssi);
     return 0;
 }
 
@@ -374,8 +407,11 @@ bool dongle_api_gamepad_hook_scan_start(void)
 {
     _wlan_sta_setup();
 
+    _wlan_scan_saw_dongle = false;
+    _wlan_scan_saw_home = false;
     cyw43_wifi_scan_options_t opts = {0};
-    return cyw43_wifi_scan(&cyw43_state, &opts, NULL, _wlan_scan_cb) == 0;
+    _wlan_scanning = cyw43_wifi_scan(&cyw43_state, &opts, NULL, _wlan_scan_cb) == 0;
+    return _wlan_scanning;
 }
 
 bool dongle_api_gamepad_hook_scan_active(void)
@@ -407,7 +443,14 @@ bool dongle_api_gamepad_hook_mode_request(dongle_mode_t mode)
 
 bool transport_wlan_take_mode(core_reportformat_t *format)
 {
-    if (!_wlan_running || _wlan_mode_request == CORE_REPORTFORMAT_UNDEFINED)
+    if (!_wlan_running)
+        return false;
+
+    // On the home network, the PC that has it open sets the mode
+    if (_wlan_home && wlan_home_take_mode(format))
+        return true;
+
+    if (_wlan_mode_request == CORE_REPORTFORMAT_UNDEFINED)
         return false;
 
     *format = _wlan_mode_request;
@@ -417,7 +460,8 @@ bool transport_wlan_take_mode(core_reportformat_t *format)
 
 bool transport_wlan_choosing(void)
 {
-    return _wlan_running && !_wlan_dgp_cfg.mode_forced && !dongle_api_gamepad_adopted();
+    // On the home network there is no dongle to follow: the mode is settled
+    return _wlan_running && !_wlan_home && !_wlan_dgp_cfg.mode_forced && !dongle_api_gamepad_adopted();
 }
 
 void dongle_api_gamepad_hook_paired(const uint8_t pin[4])
@@ -549,6 +593,8 @@ void dongle_api_gamepad_hook_reset_network(void)
 
 void transport_wlan_stop(void)
 {
+    wlan_home_stop();
+    _wlan_home = false;
     webusb_set_sink(NULL);
     _wlan_running = false;
     _wlan_rx_pending = false;
@@ -567,6 +613,7 @@ bool transport_wlan_init(core_params_s *params)
     {
         _wlan_core_params = params;
         _wlan_fill_dgp_cfg(params);
+        wlan_home_set_params(params);
         cyw43_arch_lwip_begin();
         dongle_api_gamepad_set_identity(_wlan_dgp_cfg.mode, _wlan_dgp_cfg.vid, _wlan_dgp_cfg.pid,
                                         _wlan_dgp_cfg.name, _wlan_dgp_cfg.manufacturer);
@@ -589,6 +636,7 @@ bool transport_wlan_init(core_params_s *params)
     _wlan_last_rx_us = 0;
     _wlan_rx_seen = false;
     _wlan_idle_shutdown_sent = false;
+    _wlan_started_us = time_us_64();
     _wlan_config_rx_head = 0;
     _wlan_config_rx_tail = 0;
     webusb_set_sink(&_wlan_webusb_sink);
@@ -596,9 +644,54 @@ bool transport_wlan_init(core_params_s *params)
     return true;
 }
 
+// After a scan with no dongle in it, go to the home network if it was there
+static void _wlan_check_home(void)
+{
+    if (!_wlan_scanning || cyw43_wifi_scan_active(&cyw43_state))
+        return;
+    _wlan_scanning = false;
+
+    if (_wlan_scan_saw_dongle || !_wlan_scan_saw_home || dongle_api_gamepad_adopted())
+        return;
+
+    cyw43_arch_lwip_begin();
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    cyw43_arch_lwip_end();
+    _wlan_home = wlan_home_start(_wlan_core_params);
+
+    // In auto mode there is no dongle to set the mode on the home network: use the PC's own,
+    // SInput (Steam). A mode chosen at boot stays as it is.
+    if (_wlan_home && !_wlan_dgp_cfg.mode_forced && _wlan_core_params &&
+        _wlan_core_params->core_report_format != CORE_REPORTFORMAT_SINPUT)
+        _wlan_mode_request = CORE_REPORTFORMAT_SINPUT;
+}
+
 void transport_wlan_task(uint64_t timestamp)
 {
     if (!_wlan_running)
+        return;
+
+    _wlan_check_unused_shutdown(timestamp);
+
+    if (_wlan_home)
+    {
+        if (wlan_home_idle(timestamp))
+            _wlan_request_shutdown(); // Its PC went away
+        if (wlan_home_task(timestamp))
+            return;
+
+        // The home network stayed unreachable: look for a dongle again
+        wlan_home_stop();
+        _wlan_home = false;
+        webusb_set_sink(&_wlan_webusb_sink);
+        cyw43_arch_lwip_begin();
+        dongle_api_gamepad_wlan_init(&_wlan_dgp_cfg);
+        cyw43_arch_lwip_end();
+        return;
+    }
+
+    _wlan_check_home();
+    if (_wlan_home)
         return;
 
     _wlan_service_rx_activity(timestamp);

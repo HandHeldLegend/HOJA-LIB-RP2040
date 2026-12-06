@@ -48,6 +48,9 @@ typedef struct
 
     uint8_t switchpair_configuration_block[SWITCHPAIR_CFB_SIZE];
 
+    // Home network (WLAN without a dongle)
+    uint8_t wlan_configuration_block[WLAN_CFB_SIZE];
+
     // REMAINING bytes
     uint8_t reserved[4096-TOTAL_CFB_SIZE]; 
 } settings_flash_s;
@@ -87,6 +90,9 @@ typedef struct
 
     // Switch Pair data configuration block
     uint8_t switchpair_configuration_block[SWITCHPAIR_CFB_SIZE];
+
+    // Home network (WLAN without a dongle)
+    uint8_t wlan_configuration_block[WLAN_CFB_SIZE];
 } settings_live_s;
 #pragma pack(pop)
 
@@ -101,6 +107,7 @@ extern hapticConfig_s      *haptic_config;
 extern userConfig_s        *user_config;
 extern inputConfig_s       *input_config;
 extern switchpairConfig_s  *switchpair_config;
+extern wlanConfig_s        *wlan_config;
 
 void settings_init();
 void settings_commit_blocks();

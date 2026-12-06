@@ -46,6 +46,11 @@ hapticConfig_s      *haptic_config     = NULL;
 userConfig_s        *user_config       = NULL;
 inputConfig_s       *input_config      = NULL;
 switchpairConfig_s  *switchpair_config = NULL;
+wlanConfig_s        *wlan_config = NULL;
+
+// A home network write arrives in chunks: it is staged, then applied once complete, so the
+// stored password can be kept when the app sends the name alone
+static wlanConfig_s _wlan_write;
 
 static void _settings_split_default_mode(void);
 
@@ -63,6 +68,13 @@ void settings_init()
     user_config        = (userConfig_s *)       &live_settings.user_configuration_block;
     input_config       = (inputConfig_s *)      &live_settings.input_configuration_block;
     switchpair_config  = (switchpairConfig_s *) &live_settings.switchpair_configuration_block;
+    wlan_config        = (wlanConfig_s *) &live_settings.wlan_configuration_block;
+
+    if(wlan_config->wlan_config_version != CFG_BLOCK_WLAN_VERSION)
+    {
+        memset(wlan_config, 0, sizeof(wlanConfig_s));
+        wlan_config->wlan_config_version = CFG_BLOCK_WLAN_VERSION;
+    }
 
     // Debug mac address if zero
     if(gamepad_config->gamepad_config_version != CFG_BLOCK_GAMEPAD_VERSION)
@@ -256,10 +268,35 @@ void settings_config_command(cfg_block_t block, uint8_t command)
             
         break;
 
+        case CFG_BLOCK_WLAN:
+            if (command == WLAN_CMD_CLEAR)
+            {
+                memset(wlan_config, 0, sizeof(wlanConfig_s));
+                wlan_config->wlan_config_version = CFG_BLOCK_WLAN_VERSION;
+            }
+            webusb_command_confirm_cb(CFG_BLOCK_WLAN, command, true, NULL, 0);
+        break;
+
         case CFG_BLOCK_INPUT:
             mapper_config_command(command, webusb_command_confirm_cb);
         break;
     }
+}
+
+// A complete home network write: name and the enabled flag as sent, the password as sent unless
+// the app asked to keep the stored one
+static void _wlan_apply_write(void)
+{
+    _wlan_write.ssid[sizeof(_wlan_write.ssid) - 1] = '\0';
+    _wlan_write.password[sizeof(_wlan_write.password) - 1] = '\0';
+
+    memcpy(wlan_config->ssid, _wlan_write.ssid, sizeof(wlan_config->ssid));
+    if (!(_wlan_write.flags & WLAN_FLAG_KEEP_PASSWORD))
+        memcpy(wlan_config->password, _wlan_write.password, sizeof(wlan_config->password));
+    wlan_config->flags = _wlan_write.flags & WLAN_FLAG_HOME_ENABLED;
+    wlan_config->wlan_config_version = CFG_BLOCK_WLAN_VERSION;
+
+    memset(&_wlan_write, 0, sizeof(_wlan_write));
 }
 
 void settings_write_config_block(cfg_block_t block, const uint8_t *data)
@@ -329,6 +366,12 @@ void settings_write_config_block(cfg_block_t block, const uint8_t *data)
 
         case CFG_BLOCK_USER:
             write_to_ptr = live_settings.user_configuration_block;
+        break;
+
+        case CFG_BLOCK_WLAN:
+            write_to_ptr = (uint8_t *) &_wlan_write;
+            if (completed)
+                _wlan_apply_write();
         break;
 
         case CFG_BLOCK_INPUT:
@@ -421,6 +464,17 @@ void settings_return_config_block(cfg_block_t block, setting_callback_t cb)
 
         case CFG_BLOCK_USER:
             _serialize_block(block, live_settings.user_configuration_block, USER_CFB_SIZE, cb);
+        break;
+
+        case CFG_BLOCK_WLAN:
+        {
+            // The password never leaves the gamepad: only whether one is stored
+            wlanConfig_s shown = *wlan_config;
+            if (shown.password[0] != '\0')
+                shown.flags |= WLAN_FLAG_HAS_PASSWORD;
+            memset(shown.password, 0, sizeof(shown.password));
+            _serialize_block(block, (uint8_t *) &shown, WLAN_CFB_SIZE, cb);
+        }
         break;
 
         case CFG_BLOCK_INPUT:
