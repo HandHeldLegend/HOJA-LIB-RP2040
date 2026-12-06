@@ -85,6 +85,7 @@ decr:
 
 % c-sdk {
 #include "hardware/clocks.h"
+#include "hardware/gpio.h"
 
 // Claim a PIO block with room for BOTH the decoder and the end-of-frame
 // watcher, plus a state machine for each. They must share a block so both raise
@@ -179,6 +180,13 @@ static inline void joybus_program_init(PIO pio, uint sm, uint offset, uint pin, 
 
     // Set this pin's GPIO function (connect PIO to the pad)
     pio_gpio_init(pio, pin);
+
+    // Pull low as hard as the pad allows. Behind a FET level shifter the pin
+    // sinks the shifter's pull-ups as well as the console's (~7 mA on GCU 2),
+    // and at the 4 mA default the pad's own resistance leaves the low level
+    // close to the console's threshold. A larger series resistor then tips it
+    // over: the console is heard but never hears the reply.
+    gpio_set_drive_strength(pin, GPIO_DRIVE_STRENGTH_12MA);
 
     //sm_config_set_jmp_pin(c, pin);
 
