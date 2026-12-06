@@ -489,6 +489,8 @@ static bool _core_wii_get_generated_report(core_report_s *out)
     out->reportformat = CORE_REPORTFORMAT_WII;
     out->size = len;
     out->reliable = false;
+    // An ack or status goes beside the period's input, not in place of it
+    out->followup = nwii_api_data_report_owed();
     return true;
 }
 
@@ -497,7 +499,7 @@ bool core_wii_init(core_params_s *params)
     if (params->transport_type != GAMEPAD_TRANSPORT_BLUETOOTH)
         return false;
 
-    // A real remote reports at ~100 Hz
+    // The Bluetooth HAL paces reports itself (a real remote's 100 or 200 Hz)
     params->core_pollrate_us = 8000;
 
     nwii_hid_get_report_descriptor(&_wii_hid_device.hid_report_descriptor,

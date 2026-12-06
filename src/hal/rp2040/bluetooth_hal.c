@@ -1183,6 +1183,8 @@ static void _bt_hal_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
                     if (core_get_generated_report(&report))
                     {
                         _bluetooth_hal_hid_tunnel(report.data, report.size);
+                        if (report.followup)
+                            hid_device_request_can_send_now_event(hid_cid);
                     }
                 }
                 break;

@@ -27,6 +27,9 @@
 
 // Frames sent without the ack moving before resending (an ack takes ~2 exchanges)
 #define HLINK_RETX_STALL (HLINK_WINDOW + 4)
+// The same with nothing left to send: no later frame will show the peer a gap, so a lost last frame
+// (a report is two) would otherwise wait out HLINK_RETX_STALL exchanges, ~10 ms
+#define HLINK_RETX_IDLE  4
 
 static const uint16_t _crc_table[256] = {
     0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7, 0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
@@ -213,7 +216,8 @@ void hlink_build(hlink_s *link, uint8_t out[HLINK_FRAME_SIZE])
 
     if(_in_flight(link))
     {
-        if(++link->stall >= HLINK_RETX_STALL)
+        const uint8_t limit = (link->seq_next == link->seq_head) ? HLINK_RETX_IDLE : HLINK_RETX_STALL;
+        if(++link->stall >= limit)
         {
             // Acks stopped, resend from the oldest frame
             link->seq_next = link->seq_base;
@@ -239,6 +243,17 @@ void hlink_build(hlink_s *link, uint8_t out[HLINK_FRAME_SIZE])
 
     _stamp(link, out, nak);
     link->stats.frames_tx++;
+}
+
+void hlink_exchange_lost(hlink_s *link)
+{
+    link->nak_pending = true;
+    if(_in_flight(link) && link->seq_next != link->seq_base)
+    {
+        link->seq_next = link->seq_base;
+        link->stall = 0;
+        link->stats.retransmits++;
+    }
 }
 
 // False when the application refused the packet, the frame then counts as not received
@@ -312,6 +327,8 @@ bool hlink_receive(hlink_s *link, const uint8_t in[HLINK_FRAME_SIZE])
     if(hlink_crc16(in, HLINK_IDX_CRC) != crc || in[HLINK_IDX_LEN] > HLINK_PAYLOAD_MAX)
     {
         link->stats.crc_errors++;
+        // It may have carried data
+        link->nak_pending = true;
         return false;
     }
 

@@ -287,8 +287,30 @@ void btstack_cyw43_deinit(async_context_t *context)
 #else
 #define BT_HAL_DONGLE_INTERVAL_MIN_US 0
 #endif
-// A real Wii Remote reports every 10 ms
+// A real Wii Remote reports every 10 ms (a computer), and on every poll once the host puts the link
+// in sniff: a Wii sniffs every 5 ms, 200 reports/s. At 10 ms there, one missed poll or two left 19 ms
+// and more between reports (measured on a GCU 1 and a Wii, in 34 of 35 seconds), longer than a game's
+// 16.7 ms frame.
 #define BT_HAL_WII_POLLING_RATE_MS 10
+#define BT_HAL_WII_REPORT_MIN_US   5000u
+#define BT_HAL_SLOT_US             625u
+// Wii reports waiting in the ESP32, whose completions come back late. Measured on a GCU 1 and a Wii,
+// taking turns in one run of 44 s each: waits over a 16.7 ms frame 6 with two, none with three.
+#define BT_HAL_WII_INFLIGHT        3u
+
+#define BT_HAL_HCI_CHANGE_PACKET_TYPE 0x040F
+#define BT_HAL_WII_PACKET_TYPES    0x3316u // DH1 only: the EDR bits forbid
+
+// The Wii's sniff gives one try per 5 ms poll, so each lost packet costs 5 ms, and two in a row read
+// as a stick at neutral in a game. Asked for two tries the Wii agrees: measured on a GCU 1, taking
+// turns in one run of 52 s each, waits over 12.5 ms 92 with one try and 5 with two, over 16.7 ms 12
+// and none. Out of sniff the Wii polls every 30 ms, so the link must never be left there.
+#define BT_HAL_WII_SNIFF_ATTEMPT   2u
+#define BT_HAL_WII_SNIFF_TIMEOUT   1u
+#define BT_HAL_WII_SNIFF_SLOTS_MIN 8u      // Two tries don't fit the ESP32's shorter intervals
+#define BT_HAL_WII_SNIFF_WAIT_MS   500u    // After the Wii enters sniff: its setup traffic goes first
+#define BT_HAL_WII_SNIFF_STEP_MS   300u    // For a mode change to come through
+#define BT_HAL_WII_SNIFF_TRIES     3u      // A session
 #define BT_HAL_INBOUND_FIFO_LEN 32
 
 // A paired Wii Remote connects to the console, never the reverse, so keep paging the saved
@@ -357,13 +379,27 @@ static bool _mode_wii = false;
 static bool _mode_sinput = false;
 static uint32_t _report_interval_us = BT_HAL_TARGET_POLLING_RATE_MS * 1000;
 
+// Wii mode: the host's sniff interval, between a real remote's two rates
+static uint32_t _bt_hal_wii_period(void)
+{
+    const floss_conn_t *c = floss_hci_conn_by_handle(floss_hid_handle());
+    if (!c || c->mode != FLOSS_LINK_MODE_SNIFF)
+        return _report_interval_us;
+
+    const uint32_t sniff_us = (uint32_t)c->sniff_interval * BT_HAL_SLOT_US;
+    if (sniff_us < BT_HAL_WII_REPORT_MIN_US)
+        return BT_HAL_WII_REPORT_MIN_US;
+    return (sniff_us < _report_interval_us) ? sniff_us : _report_interval_us;
+}
+
 // The report period: the mode's, slowed while BLE config is active (the beacon, or the app
 // connected) so LE gets air time
 static uint32_t _bt_hal_report_period(void)
 {
-    if (ble_config_active() && _report_interval_us < BLE_CONFIG_REPORT_INTERVAL_US)
+    const uint32_t period = _mode_wii ? _bt_hal_wii_period() : _report_interval_us;
+    if (ble_config_active() && period < BLE_CONFIG_REPORT_INTERVAL_US)
         return BLE_CONFIG_REPORT_INTERVAL_US;
-    return _report_interval_us;
+    return period;
 }
 
 static volatile bool _connected = false; // HID session up
@@ -410,6 +446,22 @@ static uint16_t _wii_acl_handle = BT_HAL_NO_HANDLE;
 static uint16_t _wii_teardown_handle = BT_HAL_NO_HANDLE;
 static uint32_t _wii_last_report_ms = 0;
 static bool _wii_radio_cycling = false;
+
+#if BT_HAL_ESP32
+// Asking for the better sniff: out of the Wii's, then back in on our terms
+typedef enum
+{
+    WII_SNIFF_IDLE,
+    WII_SNIFF_WAIT,     // The Wii entered sniff
+    WII_SNIFF_LEAVING,
+    WII_SNIFF_ENTERING,
+    WII_SNIFF_PLAIN,    // Refused: back to one try
+} wii_sniff_t;
+static floss_timer_t _wii_sniff_timer;
+static wii_sniff_t _wii_sniff = WII_SNIFF_IDLE;
+static uint16_t _wii_sniff_slots = 0;
+static uint8_t _wii_sniff_tries = 0;
+#endif
 static volatile bool _wii_stale_link = false;
 
 // Powering off, the Wii only closes the HID channels (as when quitting a title), so reconnecting
@@ -520,6 +572,17 @@ static void _bt_hal_set_discoverable(bool discoverable)
     else
         floss_timer_stop(&_wii_iac_timer);
 #endif
+}
+
+// A real Wii Remote sends plain 1 Mbit/s packets, and its largest report (27 bytes with the L2CAP
+// header) exactly fills a DH1. The controller would pick the faster EDR ones, which need a better
+// signal. DM1 stays off: it holds 17 bytes, so a report would take two polls.
+static void _bt_hal_wii_packet_types(uint16_t handle)
+{
+    uint8_t p[4];
+    floss_put_le16(&p[0], handle);
+    floss_put_le16(&p[2], BT_HAL_WII_PACKET_TYPES);
+    floss_hci_cmd(BT_HAL_HCI_CHANGE_PACKET_TYPE, p, sizeof(p), NULL, NULL);
 }
 
 static void _bt_hal_write_page_timeout(uint16_t slots)
@@ -816,6 +879,15 @@ static void _bt_hal_try_send(void)
     if (!_send_pending || !_connected)
         return;
 
+#if BT_HAL_ESP32
+    if (_mode_wii)
+    {
+        const floss_conn_t *c = floss_hci_conn_by_handle(floss_hid_handle());
+        if (c && c->inflight >= BT_HAL_WII_INFLIGHT)
+            return;
+    }
+#endif
+
     if (!floss_hid_can_send_now())
     {
 #if HOJA_BT_FLOSS_DIAG
@@ -863,6 +935,9 @@ static void _bt_hal_try_send(void)
             _diag_send_max_us = send_us;
 #endif
         tasks_mark_sent_isr();
+
+        // Sent from the next pass of the task loop, once the link has room
+        _send_pending = report.followup;
     }
 }
 
@@ -1129,6 +1204,105 @@ static void _bt_hal_wii_stall_handler(floss_timer_t *t, void *arg)
     floss_timer_start(t, BT_HAL_WII_STALL_CHECK_MS * 1000u);
 }
 
+#if BT_HAL_ESP32
+static void _bt_hal_wii_sniff_reset(void)
+{
+    floss_timer_stop(&_wii_sniff_timer);
+    _wii_sniff = WII_SNIFF_IDLE;
+    _wii_sniff_tries = 0;
+}
+
+static void _bt_hal_wii_sniff_go(wii_sniff_t state)
+{
+    _wii_sniff = state;
+    floss_timer_start(&_wii_sniff_timer, BT_HAL_WII_SNIFF_STEP_MS * 1000u);
+}
+
+static void _bt_hal_wii_sniff_enter(uint16_t handle)
+{
+    floss_gap_sniff(handle, _wii_sniff_slots, _wii_sniff_slots, BT_HAL_WII_SNIFF_ATTEMPT, BT_HAL_WII_SNIFF_TIMEOUT);
+    _bt_hal_wii_sniff_go(WII_SNIFF_ENTERING);
+}
+
+static void _bt_hal_wii_sniff_handler(floss_timer_t *t, void *arg)
+{
+    (void)t;
+    (void)arg;
+    const floss_conn_t *c = floss_hci_conn_by_handle(_wii_acl_handle);
+    if (!c || !_connected)
+    {
+        _bt_hal_wii_sniff_reset();
+        return;
+    }
+
+    switch (_wii_sniff)
+    {
+        case WII_SNIFF_WAIT:
+            floss_gap_sniff_exit(_wii_acl_handle);
+            _bt_hal_wii_sniff_go(WII_SNIFF_LEAVING);
+            break;
+
+        case WII_SNIFF_LEAVING:
+            // Still in the Wii's sniff: refused, or never came through
+            if (c->mode == FLOSS_LINK_MODE_SNIFF)
+                _wii_sniff = WII_SNIFF_IDLE;
+            else
+                _bt_hal_wii_sniff_enter(_wii_acl_handle);
+            break;
+
+        case WII_SNIFF_ENTERING:
+        case WII_SNIFF_PLAIN:
+            if (c->mode == FLOSS_LINK_MODE_SNIFF)
+            {
+                _wii_sniff = WII_SNIFF_IDLE;
+                break;
+            }
+            // Refused, and the link is out of sniff: back in as the Wii had it, until it takes
+            floss_gap_sniff(_wii_acl_handle, _wii_sniff_slots, _wii_sniff_slots, 1, 0);
+            _bt_hal_wii_sniff_go(WII_SNIFF_PLAIN);
+            break;
+
+        default:
+            break;
+    }
+}
+
+// The Wii put the link in sniff
+static void _bt_hal_wii_sniff_found(uint16_t interval)
+{
+    if (interval < BT_HAL_WII_SNIFF_SLOTS_MIN || _wii_sniff_tries >= BT_HAL_WII_SNIFF_TRIES)
+        return;
+    _wii_sniff_tries++;
+    _wii_sniff_slots = interval;
+    _wii_sniff = WII_SNIFF_WAIT;
+    floss_timer_start(&_wii_sniff_timer, BT_HAL_WII_SNIFF_WAIT_MS * 1000u);
+}
+
+static void _bt_hal_wii_sniff_mode_changed(const floss_gap_evt_t *evt)
+{
+    if (!_mode_wii || !_connected || evt->handle != _wii_acl_handle || evt->status != FLOSS_HCI_SUCCESS)
+        return;
+
+    if (evt->mode == FLOSS_LINK_MODE_SNIFF)
+    {
+        if (_wii_sniff == WII_SNIFF_ENTERING || _wii_sniff == WII_SNIFF_PLAIN)
+        {
+            // Back in: ours, or the plain one it was refused for
+            floss_timer_stop(&_wii_sniff_timer);
+            _wii_sniff = WII_SNIFF_IDLE;
+        }
+        else if (_wii_sniff == WII_SNIFF_IDLE)
+        {
+            _bt_hal_wii_sniff_found(evt->interval);
+        }
+        return;
+    }
+
+    if (_wii_sniff == WII_SNIFF_LEAVING)
+        _bt_hal_wii_sniff_enter(evt->handle);
+}
+#endif
+
 // When a title starts, the Wii reloads its system software but keeps the link, and its new stack
 // addresses L2CAP channels that no longer exist. Drop the stale link and reconnect straight away,
 // as a real remote does. The restart runs from the task, outside the stack.
@@ -1301,6 +1475,14 @@ static void _bt_hal_on_connected(const floss_addr_t *host)
     _bt_hal_swift_pair_stop();
     _bt_hal_report_timer_start();
     _bt_hal_clock_start();
+    if (_mode_wii)
+        _bt_hal_wii_packet_types(_wii_acl_handle);
+#if BT_HAL_ESP32
+    // The Wii may already have entered sniff, while the channels opened
+    const floss_conn_t *c = floss_hci_conn_by_handle(_wii_acl_handle);
+    if (_mode_wii && c && c->mode == FLOSS_LINK_MODE_SNIFF && _wii_sniff == WII_SNIFF_IDLE)
+        _bt_hal_wii_sniff_found(c->sniff_interval);
+#endif
 }
 
 // The HID channels closed. Called once per session: when FLOSS leaves the connected state (the
@@ -1313,6 +1495,9 @@ static void _bt_hal_session_closed(void)
     _connected = false;
     _send_pending = false;
     floss_timer_stop(&_report_timer);
+#if BT_HAL_ESP32
+    _bt_hal_wii_sniff_reset();
+#endif
     _bt_hal_clock_stop();
 
     // Torn down by our own restart: the stack comes back and reconnects
@@ -2326,6 +2511,12 @@ static void _bt_hal_gap_event(const floss_gap_evt_t *evt, void *user)
         }
         break;
 
+#if BT_HAL_ESP32
+    case FLOSS_GAP_EVT_MODE_CHANGE:
+        _bt_hal_wii_sniff_mode_changed(evt);
+        break;
+#endif
+
     case FLOSS_GAP_EVT_PAIRING_COMPLETE:
         // A Switch paired over Bluetooth: keep its key for USB pairing and the reconnect
         if (core_current_reportformat() == CORE_REPORTFORMAT_SWPRO)
@@ -2455,6 +2646,7 @@ static void _bt_hal_timers_init(void)
     floss_timer_init(&_wii_stall_timer, _bt_hal_wii_stall_handler, NULL);
 #if BT_HAL_ESP32
     floss_timer_init(&_wii_iac_timer, _bt_hal_wii_iac_handler, NULL);
+    floss_timer_init(&_wii_sniff_timer, _bt_hal_wii_sniff_handler, NULL);
 #endif
     floss_timer_init(&_call_timer, _bt_hal_call_timeout, NULL);
     floss_timer_init(&_swift_pair_timer, _bt_hal_swift_pair_timeout, NULL);
@@ -2476,11 +2668,16 @@ static bool _bt_hal_stack_start(const uint8_t *mac)
     _wii_teardown_handle = BT_HAL_NO_HANDLE;
     _wii_page_pending = false;
     _wii_stale_link = false;
+#if BT_HAL_ESP32
+    _wii_sniff = WII_SNIFF_IDLE;
+    _wii_sniff_tries = 0;
+#endif
     _call_handle = BT_HAL_NO_HANDLE;
 
 #if BT_HAL_ESP32
     // The bridge starts its controller with the address, so a new one restarts the ESP32
     esp32_hci_set_radio_mac(mac);
+    esp32_hci_packet_types_hold(_mode_wii);
     floss_init_t init = {
         .transport = esp32_hci_floss_transport(),
         .chipset = &esp32_hci_floss_chipset,

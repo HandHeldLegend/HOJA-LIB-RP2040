@@ -123,6 +123,9 @@ bool hlink_tx_pending(const hlink_s *link);
 // Next frame to send, always HLINK_FRAME_SIZE bytes
 void hlink_build(hlink_s *link, uint8_t out[HLINK_FRAME_SIZE]);
 
+// The transport knows an exchange failed: resend what isn't acked, and ask the peer to, now
+void hlink_exchange_lost(hlink_s *link);
+
 // False if the frame failed its CRC
 bool hlink_receive(hlink_s *link, const uint8_t in[HLINK_FRAME_SIZE]);
 

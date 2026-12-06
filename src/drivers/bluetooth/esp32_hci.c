@@ -399,6 +399,10 @@ static void _engine_fail(bool nack)
     if(nack) _eng.nacks++;
     else _eng.timeouts++;
 
+    uint32_t save = spin_lock_blocking(_lock);
+    hlink_exchange_lost(&_link);
+    spin_unlock(_lock, save);
+
     _next_start_us = sys_hal_now_us() + ENGINE_BACKOFF_US;
     _busy = false;
 }
@@ -929,6 +933,12 @@ static uint16_t _pt_handle = 0xFFFF;
 static uint16_t _pt_current = PACKET_TYPES_ALL;
 static uint8_t _pt_max_slots = 1;
 static bool _pt_sniff = false;
+static bool _pt_hold = false;
+
+void esp32_hci_packet_types_hold(bool hold)
+{
+    _pt_hold = hold;
+}
 
 static void _packet_type_link(uint16_t handle)
 {
@@ -942,7 +952,7 @@ static void _packet_type_link(uint16_t handle)
 
 static void _packet_type_event(const uint8_t *evt, uint16_t len)
 {
-    if(len < 2) return;
+    if(len < 2 || _pt_hold) return;
 
     switch(evt[0])
     {

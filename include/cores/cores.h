@@ -25,6 +25,7 @@ typedef struct
 {
     core_reportformat_t reportformat;
     bool reliable;
+    bool followup; // Another report belongs to this period: generate and send it right after
     uint8_t size;
     uint8_t data[CORE_REPORT_DATA_LEN];
 } core_report_s;

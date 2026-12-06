@@ -55,6 +55,8 @@ bool esp32_hci_backend_update_mode(void);
 #include "floss/floss_transport.h"
 floss_transport_t *esp32_hci_floss_transport(void);
 extern const floss_chipset_t esp32_hci_floss_chipset;
+// Leave every link's packet types to the HAL
+void esp32_hci_packet_types_hold(bool hold);
 #else
 // A const hci_transport_t *
 const void *esp32_hci_transport_instance(void);
